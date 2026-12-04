@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+brightness_state.json
+build/
+dist/
+.claude/

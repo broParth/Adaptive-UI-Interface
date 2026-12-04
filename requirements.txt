@@ -6,3 +6,4 @@ screen_brightness_control>=0.22.0
 plyer>=2.1.0
 screeninfo>=0.8.1
 pyinstaller>=6.0.0
+pywebview>=6.0

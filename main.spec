@@ -2,13 +2,15 @@
 from PyInstaller.utils.hooks import collect_data_files
 
 ctk_datas = collect_data_files('customtkinter')
+webview_datas = collect_data_files('webview')
+app_datas = [('web', 'web'), ('assets/icon.ico', 'assets'), ('assets/tray.png', 'assets')]
 
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=ctk_datas,
+    datas=ctk_datas + webview_datas + app_datas,
     hiddenimports=[
         'pynput',
         'pynput.keyboard._win32',
@@ -22,6 +24,9 @@ a = Analysis(
         'plyer',
         'plyer.platforms.win.notification',
         'screeninfo',
+        'webview',
+        'webview.platforms.winforms',
+        'webui_app',
     ],
     hookspath=[],
     hooksconfig={},
@@ -51,4 +56,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon='assets/icon.ico',
 )
