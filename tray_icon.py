@@ -13,7 +13,16 @@ logger = logging.getLogger("AdaptiveUI.Tray")
 
 
 def _create_icon_image():
-    """Generate a simple tray icon programmatically (no external file needed)."""
+    """The app mark (assets/tray.png, made by assets/make_icons.py); drawn fallback if missing."""
+    import os
+    import sys
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(base, "assets", "tray.png")
+    try:
+        return Image.open(path).convert("RGBA")
+    except Exception:
+        logger.debug("Tray icon asset missing; drawing fallback.")
+
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -112,7 +121,7 @@ class TrayIcon:
         self._icon = pystray.Icon(
             name="adaptive_ui",
             icon=_create_icon_image(),
-            title="Adaptive UI Engine — Running",
+            title="Adaptive UI — Running",
             menu=self._build_menu(),
         )
 

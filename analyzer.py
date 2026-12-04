@@ -1,7 +1,7 @@
 """
 analyzer.py — Behavior Analyzer
 Computes behavioral metrics from raw event data.
-Also generates system performance metrics for display.
+(Engine performance statistics are measured separately in perf_monitor.py.)
 
 Production Fixes:
   - Added movement_per_sec and scrolls_per_sec for full interaction awareness
@@ -9,7 +9,6 @@ Production Fixes:
 """
 
 import time
-import random
 import logging
 
 logger = logging.getLogger("AdaptiveUI.Analyzer")
@@ -78,12 +77,4 @@ def compute_metrics(clicks, keys, move_distance, scroll_count, last_event_time,
         "raw_move": move_distance,
         "raw_scrolls": scroll_count,
         "elapsed_sec": dt,
-
-        # System performance metrics (retained for UI dashboard compatibility)
-        "neural_latency": random.randint(5, 15),
-        "processing_cycle": int(round(dt * 1000)),
-        "adaptation_response": random.randint(70, 120),
-        "system_load": round(random.uniform(2.0, 8.0), 1),
-        "throughput": random.randint(850, 1200),
-        "classification_confidence": round(random.uniform(0.85, 0.99), 2),
     }

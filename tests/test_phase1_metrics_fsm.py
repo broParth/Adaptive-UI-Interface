@@ -598,12 +598,12 @@ class TestPhase15Polish(unittest.TestCase):
             self.assertIsNone(sb._prev_state,
                 "invalidate_brightness_state() must set _prev_state to None")
 
-            # The next apply_system_effects("ACTIVE") must call set_brightness(100)
+            # The next apply_system_effects("ACTIVE") must re-apply ACTIVE's level
             with patch.object(sb, "set_brightness") as mock_set, \
                  patch.object(sb, "apply_mouse_slowdown"), \
                  patch.object(sb, "restore_mouse_speed"):
                 sb.apply_system_effects("ACTIVE", state_duration=0.0)
-                mock_set.assert_called_once_with(100)
+                mock_set.assert_called_once_with(sb.BRIGHTNESS_LEVELS["ACTIVE"])
         finally:
             with sb._state_lock:
                 sb._prev_state = original_prev

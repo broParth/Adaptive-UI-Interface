@@ -8,14 +8,24 @@ Critical Fixes Applied:
   - Animation generation counters to cancel stale fades
   - Destroyed-window protection
   - ~60 FPS fade interpolation (16ms steps)
-  - Multi-monitor aware positioning via screeninfo
+  - Multi-monitor aware positioning via screeninfo (cached, TTL + throttled
+    miss refresh, so state changes don't query the OS every time)
+  - Overlays realized off-screen during click-through setup (no startup flash)
 """
 
 import customtkinter as ctk
 import ctypes
 import logging
+import time
+from collections import namedtuple
 
 logger = logging.getLogger("AdaptiveUI.Overlay")
+
+# ─── Monitor Cache ────────────────────────────────────────────────────────────
+# Monitor bounds in Tk logical pixels.
+_MonitorBounds = namedtuple("_MonitorBounds", "x y width height")
+MONITOR_CACHE_TTL = 30.0              # seconds; periodic refresh for res/DPI changes
+MONITOR_MISS_REFRESH_INTERVAL = 2.0   # seconds; min gap between miss-triggered refreshes
 
 # ─── Win32 Constants for Click-Through ────────────────────────────────────────
 GWL_EXSTYLE = -20
@@ -47,7 +57,7 @@ class OverlayController:
       - IDLE:   Full-screen dim overlay with "SYSTEM PAUSED"
       - FOCUS:  Minimal floating bar at top-center
       - ACTIVE: Small corner widget at bottom-right
-      - ERROR:  Warning bar at top-center
+      - ASSIST: Warning bar at top-center (repeated in-place clicking)
 
     All overlays are click-through (Win32) and use non-blocking fade animations.
     """
@@ -59,6 +69,11 @@ class OverlayController:
         # Get screen dimensions
         self.screen_w = root.winfo_screenwidth()
         self.screen_h = root.winfo_screenheight()
+
+        # Cached monitor bounds (logical px) — avoids an OS query on every state change
+        self._cached_monitors = []
+        self._monitors_refreshed_at = 0.0
+        self._refresh_monitors()
 
         # Animation generation counters (per window) for stale fade cancellation
         self._fade_gen = {}
@@ -80,6 +95,8 @@ class OverlayController:
         """Apply click-through styles to all overlay windows after they are realized."""
         for win in [self.idle_win, self.focus_win, self.active_win, self.error_win]:
             try:
+                # Move window far off-screen to eliminate any visible flash during setup
+                win.geometry(f"+{self.screen_w * 3}+0")
                 win.deiconify()
                 win.update_idletasks()
                 _make_click_through(win)
@@ -194,7 +211,7 @@ class OverlayController:
 
         self.active_metrics_label = ctk.CTkLabel(
             inner,
-            text="Clicks: 0/s  |  Latency: 8ms",
+            text="Clicks: 0.0/s",
             font=ctk.CTkFont(family="Consolas", size=10),
             text_color="#00d4aa",
         )
@@ -229,7 +246,7 @@ class OverlayController:
 
         ctk.CTkLabel(
             inner,
-            text="⚠️  ERROR ASSISTANCE MODE  —  Low confidence input detected",
+            text="🤝  ASSIST MODE  —  Repeated clicking detected",
             font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
             text_color="#ff8a80",
         ).pack(expand=True)
@@ -241,43 +258,84 @@ class OverlayController:
     # ANIMATION AND MULTI-MONITOR
     # ═══════════════════════════════════════════════════════════════════════════
 
-    def _get_active_monitor(self):
-        """Find the monitor where the cursor is currently located, scaled to Tkinter's logical pixels."""
+    def _refresh_monitors(self):
+        """Synchronously query and cache logical monitor bounds."""
+        self._monitors_refreshed_at = time.monotonic()
+
+        # Re-read the logical screen size: it changes with resolution/DPI changes,
+        # and a stale value would skew the physical→logical scale below.
+        try:
+            self.screen_w = self.root.winfo_screenwidth()
+            self.screen_h = self.root.winfo_screenheight()
+        except Exception:
+            pass  # Keep last known values
+
         try:
             from screeninfo import get_monitors
             monitors = get_monitors()
-            
-            # Calculate scaling factor (Tkinter logical width / Primary physical width)
+
             primary = next((m for m in monitors if m.is_primary), monitors[0])
+            # Tk reports logical pixels; screeninfo reports physical pixels.
             scale_x = self.screen_w / primary.width
             scale_y = self.screen_h / primary.height
-            
-            # Pointer is in logical pixels, convert to physical to find correct monitor
-            cx = self.root.winfo_pointerx() / scale_x
-            cy = self.root.winfo_pointery() / scale_y
-            
-            class LogicalMonitor:
-                def __init__(self, m):
-                    self.x = int(m.x * scale_x)
-                    self.y = int(m.y * scale_y)
-                    self.width = int(m.width * scale_x)
-                    self.height = int(m.height * scale_y)
-                    
-            for m in monitors:
-                if m.x <= cx <= m.x + m.width and m.y <= cy <= m.y + m.height:
-                    return LogicalMonitor(m)
-                    
-            # Default to primary if pointer is somehow out of bounds
-            return LogicalMonitor(primary)
-            
-        except Exception as e:
-            logger.warning(f"Monitor detection failed: {e}")
 
-        # Fallback to logical primary screen
-        class DummyMonitor:
-            x, y = 0, 0
-            width, height = self.screen_w, self.screen_h
-        return DummyMonitor()
+            self._cached_monitors = [
+                _MonitorBounds(
+                    int(m.x * scale_x),
+                    int(m.y * scale_y),
+                    int(m.width * scale_x),
+                    int(m.height * scale_y),
+                )
+                for m in monitors
+            ]
+        except Exception as e:
+            logger.warning("Monitor cache refresh failed: %s", e)
+            self._cached_monitors = [self._fallback_monitor()]
+
+    def _fallback_monitor(self):
+        """Primary-screen bounds in logical pixels, used when detection fails."""
+        return _MonitorBounds(0, 0, self.screen_w, self.screen_h)
+
+    def _find_monitor(self, cx, cy):
+        """Return the cached monitor containing (cx, cy), or None."""
+        for m in self._cached_monitors:
+            if m.x <= cx < m.x + m.width and m.y <= cy < m.y + m.height:
+                return m
+        return None
+
+    def _get_active_monitor(self):
+        """
+        Find the monitor where the cursor is currently located, using a cache.
+
+        The cache is refreshed when:
+          - it is older than MONITOR_CACHE_TTL (catches resolution/DPI changes
+            that leave the cursor inside a stale-but-valid rectangle), or
+          - the cursor is outside every cached monitor (plug/unplug), throttled
+            to MONITOR_MISS_REFRESH_INTERVAL so a cursor sitting in a gap
+            between mis-scaled monitors can't trigger a query per state change.
+        Always returns a monitor (falls back to the primary screen).
+        """
+        now = time.monotonic()
+        if now - self._monitors_refreshed_at >= MONITOR_CACHE_TTL:
+            self._refresh_monitors()
+
+        cx = self.root.winfo_pointerx()
+        cy = self.root.winfo_pointery()
+
+        m = self._find_monitor(cx, cy)
+        if m is not None:
+            return m
+
+        if now - self._monitors_refreshed_at >= MONITOR_MISS_REFRESH_INTERVAL:
+            logger.debug("Cursor (%s, %s) outside cached monitors; refreshing.", cx, cy)
+            self._refresh_monitors()
+            m = self._find_monitor(cx, cy)
+            if m is not None:
+                return m
+
+        if self._cached_monitors:
+            return self._cached_monitors[0]
+        return self._fallback_monitor()
 
     def _fade_to(self, win, target_alpha, step=0.05):
         """
@@ -336,14 +394,13 @@ class OverlayController:
         mps = metrics.get("movement_per_sec", 0)
         sps = metrics.get("scrolls_per_sec", 0)
         cps = metrics.get("clicks_per_sec", 0)
-        lat = metrics.get("neural_latency", 8)
-        # Show the dominant activity signal
+        # Show the dominant activity signal plus clicks (all real measurements)
         if mps > 50:
-            return f"Move: {mps:.0f}px/s  |  Latency: {lat}ms"
+            return f"Move: {mps:.0f} px/s  |  Clicks: {cps:.1f}/s"
         elif sps > 1:
-            return f"Scroll: {sps:.0f}/s  |  Latency: {lat}ms"
+            return f"Scroll: {sps:.1f}/s  |  Clicks: {cps:.1f}/s"
         else:
-            return f"Clicks: {cps:.0f}/s  |  Latency: {lat}ms"
+            return f"Clicks: {cps:.1f}/s"
 
     def show_state(self, state, metrics=None):
         """

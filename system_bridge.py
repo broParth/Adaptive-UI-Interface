@@ -10,6 +10,18 @@ Phase 1.5 additions:
   - Skip redundant set_brightness() calls when the target value has not changed.
   - Routine FSM transitions do not generate OS-level Windows notifications.
   - If original brightness was never captured, restoration is a no-op (no fallback invented).
+
+Process safety:
+  - Importing this module has NO side effects. Only the engine calls
+    initialize(), which captures the original brightness / mouse speed,
+    recovers from a previous crash and registers the exit-time restore.
+    Other processes that import it (the web dashboard is started by
+    re-importing main.py) stay inert: they never capture an "original",
+    never write brightness and never restore anything on exit.
+  - All brightness writes go through one writer thread that applies only the
+    newest requested level, in order. restore_original_brightness() drops any
+    queued level and waits for an in-flight write, so no stale write can land
+    after a restore.
 """
 
 import threading
@@ -78,9 +90,6 @@ def _init_mouse_safety():
         logger.warning("Mouse safety init failed: %s", e)
         _original_mouse_speed = 10
 
-# Initialize immediately on import
-_init_mouse_safety()
-
 
 def _capture_original_brightness():
     """Read and cache the current display brightness once at startup."""
@@ -121,8 +130,35 @@ def _capture_original_brightness():
         logger.info("Could not capture original brightness (brightness control unavailable): %s", e)
 
 
-# Capture immediately on module load so every code path has access to it.
-_capture_original_brightness()
+_initialized = False
+_init_lock = threading.Lock()
+
+
+def initialize():
+    """
+    Take ownership of display brightness and mouse speed for this process.
+
+    Call once, from the engine only. Captures the user's original values,
+    recovers from a previous unclean exit and registers the exit-time restore.
+    Idempotent.
+    """
+    global _initialized
+    with _init_lock:
+        if _initialized:
+            return
+        _initialized = True
+    _init_mouse_safety()
+    _capture_original_brightness()
+    atexit.register(_restore_all_at_exit)
+
+
+def is_initialized():
+    return _initialized
+
+
+def _restore_all_at_exit():
+    restore_original_brightness()
+    restore_mouse_speed()
 
 
 def _record_brightness_sidecar():
@@ -160,8 +196,48 @@ def _set_brightness_safe(level):
         logger.info("Brightness unavailable: %s", e)
 
 
+# ─── Single brightness writer ────────────────────────────────────────────────
+# Hardware writes are slow (~50–500 ms through WMI/DDC). One writer thread
+# applies them strictly in order and only ever the newest requested level, so
+# a slow "100%" can never land after a later "46%" or after a restore.
+_write_lock = threading.Lock()        # held for the duration of any hardware write
+_writer_cond = threading.Condition()
+_pending_level = None                 # newest requested level not yet written
+_writer_thread = None
+
+
+def _writer_loop():
+    global _pending_level
+    while True:
+        with _writer_cond:
+            while _pending_level is None:
+                _writer_cond.wait()
+            level, _pending_level = _pending_level, None
+        with _write_lock:
+            _set_brightness_safe(level)
+
+
 def set_brightness(level):
-    threading.Thread(target=_set_brightness_safe, args=(level,), daemon=True).start()
+    """Request a brightness level; returns immediately. Newest request wins."""
+    global _pending_level, _writer_thread
+    with _writer_cond:
+        _pending_level = int(level)
+        if _writer_thread is None or not _writer_thread.is_alive():
+            _writer_thread = threading.Thread(target=_writer_loop, name="brightness-writer", daemon=True)
+            _writer_thread.start()
+        _writer_cond.notify()
+
+
+def _cancel_pending_and_wait(timeout=3.0):
+    """Drop any queued level and wait for an in-flight write to finish."""
+    global _pending_level
+    with _writer_cond:
+        _pending_level = None
+    if _write_lock.acquire(timeout=timeout):
+        _write_lock.release()
+        return True
+    logger.warning("Timed out waiting for an in-flight brightness write.")
+    return False
 
 
 def is_brightness_available():
@@ -235,6 +311,16 @@ def invalidate_brightness_state():
         _prev_state = None
 
 
+# ─── Brightness per state (percent) ─────────────────────────────────────────
+# States not listed leave brightness alone: BROWSING returns to the user's own
+# setting (see below); ASSIST keeps whatever the previous state applied.
+BRIGHTNESS_LEVELS = {
+    "IDLE": 30,     # dim on inactivity
+    "FOCUS": 80,    # comfortable for focused work (80–85 works well)
+    "ACTIVE": 70,   # high-intensity interaction
+}
+
+
 def apply_system_effects(state, state_duration=0.0):
     global _prev_state
 
@@ -254,15 +340,11 @@ def apply_system_effects(state, state_duration=0.0):
             return  # State unchanged — skip redundant effect application.
         _prev_state = state
 
-    if state == "IDLE":
-        set_brightness(30)           # Dim screen on inactivity
-    elif state == "FOCUS":
-        set_brightness(80)           # Comfortable reading brightness for focused work
-    elif state == "ACTIVE":
-        set_brightness(100)          # Full brightness for high-intensity interaction
+    if state in BRIGHTNESS_LEVELS:
+        set_brightness(BRIGHTNESS_LEVELS[state])
     elif state in ("BROWSING", "NORMAL"):
         # Restore original pre-application brightness when returning to normal use.
-        # This handles transitions like ACTIVE(100%) -> BROWSING where the display
+        # This handles transitions like ACTIVE -> BROWSING where the display
         # would otherwise stay at the previous state's brightness level.
         if _original_brightness is not None:
             set_brightness(_original_brightness)
@@ -284,6 +366,9 @@ def restore_original_brightness():
     as 50% or 100% is invented.
     """
     global _restored_once, _brightness_recorded_in_sidecar, _current_applied_brightness
+    # Nothing queued or in flight may land after the restore
+    _cancel_pending_and_wait()
+
     if _restored_once:
         return
 
@@ -301,7 +386,8 @@ def restore_original_brightness():
             needs_write = (_current_applied_brightness != _original_brightness)
 
         if needs_write:
-            sbc.set_brightness(_original_brightness)
+            with _write_lock:
+                sbc.set_brightness(_original_brightness)
             with _brightness_lock:
                 _current_applied_brightness = _original_brightness
 
@@ -317,6 +403,3 @@ def restore_original_brightness():
 def reset_brightness():
     """Legacy alias — restores the original pre-application brightness."""
     restore_original_brightness()
-
-
-atexit.register(restore_original_brightness)

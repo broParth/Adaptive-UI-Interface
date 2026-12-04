@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Adaptive UI</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="booting">
+
+<!-- Shared SVG definitions: the chrome finish used by the logo everywhere -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="chrome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F7F9FB"/>
+      <stop offset="0.22" stop-color="#C3C9D1"/>
+      <stop offset="0.48" stop-color="#5E6773"/>
+      <stop offset="0.56" stop-color="#2E343C"/>
+      <stop offset="0.64" stop-color="#C9CFD6"/>
+      <stop offset="0.82" stop-color="#8E97A3"/>
+      <stop offset="1" stop-color="#EEF1F4"/>
+    </linearGradient>
+    <linearGradient id="glint" x1="0" y1="0" x2="1" y2="0" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#fff" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <symbol id="mark" viewBox="0 0 64 64">
+      <!-- Iris: a gauge bezel open at the lower right, and the pupil that adapts -->
+      <circle class="mark-ring" cx="32" cy="32" r="24" fill="none" stroke="url(#chrome)"
+              stroke-width="6.5" stroke-linecap="round"
+              stroke-dasharray="125.66 150.8" transform="rotate(60 32 32)"/>
+      <circle class="mark-pupil" cx="32" cy="32" r="8" fill="url(#chrome)"/>
+    </symbol>
+  </defs>
+</svg>
+
+<!-- ─── Intro ─────────────────────────────────────────────────────────── -->
+<div id="intro" aria-hidden="true">
+  <div class="intro-stage">
+    <svg class="intro-mark" viewBox="0 0 64 64">
+      <circle class="intro-ring" cx="32" cy="32" r="24" fill="none" stroke="url(#chrome)"
+              stroke-width="6.5" stroke-linecap="round"
+              stroke-dasharray="125.66 150.8" transform="rotate(60 32 32)"/>
+      <circle class="intro-pupil" cx="32" cy="32" r="8" fill="url(#chrome)"/>
+    </svg>
+    <div class="intro-word">Adaptive UI</div>
+  </div>
+  <p class="intro-skip">Click or press any key to skip</p>
+</div>
+
+<!-- ─── App shell ─────────────────────────────────────────────────────── -->
+<div id="shell">
+  <nav class="rail" aria-label="Sections">
+    <div class="rail-mark" title="Adaptive UI"><svg viewBox="0 0 64 64"><use href="#mark"/></svg></div>
+    <button class="nav-item" data-page="live" aria-current="page">
+      <svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Live</span>
+    </button>
+    <button class="nav-item" data-page="sessions">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 8.5 15.5 12 10 15.5Z"/></svg><span>Sessions</span>
+    </button>
+    <button class="nav-item" data-page="history">
+      <svg viewBox="0 0 24 24"><path d="M4 20h16M6.5 20v-7M11 20V6M15.5 20v-9M20 20v-4"/></svg><span>History</span>
+    </button>
+    <button class="nav-item" data-page="logs">
+      <svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg><span>Logs</span>
+    </button>
+    <button class="nav-item" data-page="settings">
+      <svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg><span>Settings</span>
+    </button>
+  </nav>
+
+  <header class="topbar">
+    <h1 id="page-title">Live</h1>
+    <div class="topbar-status">
+      <span id="monitor-status" class="status"><span class="dot"></span><span class="text">Connecting to engine</span></span>
+      <span id="context-status" class="status muted"></span>
+    </div>
+    <button id="pause-btn" class="btn" type="button" data-command="toggle_pause">
+      <svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg><span>Pause</span>
+    </button>
+  </header>
+
+  <main class="pages">
+    <!-- Live -->
+    <section class="page" id="page-live" data-title="Live">
+      <div class="hero" id="hero">
+        <div class="hero-main">
+          <p class="hero-label">Right now you're</p>
+          <div class="state-name" id="state-name">Idle</div>
+          <p class="hero-reason" id="state-reason">Waiting for the engine</p>
+        </div>
+        <dl class="hero-stats">
+          <div><dt>In this state</dt><dd id="state-duration">0s</dd></div>
+          <div><dt>Changes this run</dt><dd id="transition-count">0</dd></div>
+        </dl>
+      </div>
+
+      <div class="grid-2">
+        <section class="panel">
+          <h2>Input</h2>
+          <p class="panel-sub">Averaged over the last second, the same numbers the engine decides on</p>
+          <dl class="readouts" id="rates">
+            <div><dt>Typing</dt><dd><b data-rate="keys_per_sec">0.0</b><span>keys/s</span></dd></div>
+            <div><dt>Mouse</dt><dd><b data-rate="movement_per_sec">0</b><span>px/s</span></dd></div>
+            <div><dt>Scroll</dt><dd><b data-rate="scrolls_per_sec">0.0</b><span>per s</span></dd></div>
+            <div><dt>Clicks</dt><dd><b data-rate="clicks_per_sec">0.0</b><span>per s</span></dd></div>
+            <div><dt>Idle for</dt><dd><b id="idle-time">0.0</b><span>s</span></dd></div>
+          </dl>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Recent changes</h2>
+            <button class="link" type="button" data-goto="logs">Open logs</button>
+          </div>
+          <ol class="changes" id="recent-changes">
+            <li class="empty">No state changes yet</li>
+          </ol>
+        </section>
+      </div>
+
+      <div class="grid-2">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Calibration</h2>
+            <span class="tag" id="calibration-status">Learning</span>
+          </div>
+          <p class="panel-sub">Your typical speed compared with the default user the thresholds started from</p>
+          <div class="calibration" id="calibration"></div>
+        </section>
+
+        <section class="panel">
+          <h2>Engine</h2>
+          <p class="panel-sub">Measured from the engine process</p>
+          <dl class="readouts compact" id="perf">
+            <div><dt>Update cycle</dt><dd><b data-perf="cycle_ms">–</b><span>ms</span></dd></div>
+            <div><dt>Work per cycle</dt><dd><b data-perf="work_ms">–</b><span>ms</span></dd></div>
+            <div><dt>CPU</dt><dd><b data-perf="cpu_percent">–</b><span>%</span></dd></div>
+            <div><dt>Memory</dt><dd><b data-perf="memory_mb">–</b><span>MB</span></dd></div>
+            <div><dt>Input events</dt><dd><b data-perf="events_per_sec">–</b><span>per s</span></dd></div>
+          </dl>
+        </section>
+      </div>
+    </section>
+
+    <!-- Sessions -->
+    <section class="page" id="page-sessions" data-title="Sessions" hidden>
+      <div class="empty-state">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 8.5 15.5 12 10 15.5Z"/></svg>
+        <h2>Track a block of work</h2>
+        <p>Name what you're about to do, start a session, and get a summary of your focus, switches and idle time when it ends.</p>
+        <p class="note">Sessions arrive in the next update.</p>
+      </div>
+    </section>
+
+    <!-- History -->
+    <section class="page" id="page-history" data-title="History" hidden>
+      <div class="empty-state">
+        <svg viewBox="0 0 24 24"><path d="M4 20h16M6.5 20v-7M11 20V6M15.5 20v-9M20 20v-4"/></svg>
+        <h2>See your days and weeks</h2>
+        <p>Focus time per day, your most productive hours, and how your rhythm changes over time.</p>
+        <p class="note">History starts recording once sessions are added.</p>
+      </div>
+    </section>
+
+    <!-- Logs -->
+    <section class="page" id="page-logs" data-title="Logs" hidden>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>State changes</h2>
+          <div class="actions">
+            <button class="btn" type="button" data-command="copy_log">Copy</button>
+            <button class="btn" type="button" data-command="clear_log">Clear</button>
+          </div>
+        </div>
+        <p class="panel-sub" id="log-summary">The last 100 changes from this run</p>
+        <table class="log-table">
+          <thead><tr><th>Time</th><th>From</th><th>To</th><th class="num">Time in previous state</th></tr></thead>
+          <tbody id="log-rows"><tr class="empty"><td colspan="4">No state changes yet</td></tr></tbody>
+        </table>
+      </section>
+    </section>
+
+    <!-- Settings -->
+    <section class="page" id="page-settings" data-title="Settings" hidden>
+      <section class="panel settings">
+        <div class="setting">
+          <div>
+            <h2>Intro animation</h2>
+            <p class="panel-sub">Play the intro when the app opens</p>
+          </div>
+          <label class="switch"><input type="checkbox" id="setting-play-intro" checked><span></span></label>
+        </div>
+        <div class="setting">
+          <div>
+            <h2>Monitoring</h2>
+            <p class="panel-sub">Pausing stops all overlays and brightness changes until you resume</p>
+          </div>
+          <button class="btn" type="button" data-command="toggle_pause" id="settings-pause">Pause monitoring</button>
+        </div>
+        <div class="setting">
+          <div>
+            <h2>Calibration</h2>
+            <p class="panel-sub">Forget what the engine learned about your typing, mouse and scrolling</p>
+          </div>
+          <button class="btn danger" type="button" data-command="reset_calibration" data-confirm="Reset calibration to defaults?">Reset calibration</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

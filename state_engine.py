@@ -25,30 +25,38 @@ import time
 import logging
 from collections import deque
 
+from adaptive_profile import DEFAULT_THRESHOLDS
+
 logger = logging.getLogger("AdaptiveUI.FSM")
 
 # ─── Configurable Hysteresis Thresholds ───────────────────────────────────────
-# ACTIVE: High-intensity interaction
-ACTIVE_ENTRY_MOVE = 250.0      # px/s
-ACTIVE_ENTRY_CLICKS = 2.5      # clicks/s
-ACTIVE_ENTRY_SCROLLS = 1.5     # scrolls/s
+# The defaults live in adaptive_profile.Thresholds. When a UserProfile is
+# attached, the engine uses the profile's personalised (scaled) thresholds;
+# without one it uses these defaults unchanged. The module-level names below
+# are kept as read-only aliases of the defaults for backward compatibility.
+_D = DEFAULT_THRESHOLDS
 
-ACTIVE_EXIT_MOVE = 140.0       # px/s
-ACTIVE_EXIT_CLICKS = 1.0       # clicks/s
-ACTIVE_EXIT_SCROLLS = 0.5      # scrolls/s
+# ACTIVE: High-intensity interaction
+ACTIVE_ENTRY_MOVE = _D.active_entry_move          # px/s
+ACTIVE_ENTRY_CLICKS = _D.active_entry_clicks      # clicks/s
+ACTIVE_ENTRY_SCROLLS = _D.active_entry_scrolls    # scrolls/s
+
+ACTIVE_EXIT_MOVE = _D.active_exit_move            # px/s
+ACTIVE_EXIT_CLICKS = _D.active_exit_clicks        # clicks/s
+ACTIVE_EXIT_SCROLLS = _D.active_exit_scrolls      # scrolls/s
 
 # FOCUS: Sustained concentrated typing
-FOCUS_ENTRY_KEYS = 2.0         # keys/s (~24+ WPM)
-FOCUS_ENTRY_MAX_MOVE = 40.0    # px/s (resting hand drift tolerance)
-FOCUS_ENTRY_MAX_SCROLL = 0.5   # scrolls/s
+FOCUS_ENTRY_KEYS = _D.focus_entry_keys            # keys/s (~24+ WPM)
+FOCUS_ENTRY_MAX_MOVE = _D.focus_entry_max_move    # px/s (resting hand drift tolerance)
+FOCUS_ENTRY_MAX_SCROLL = _D.focus_entry_max_scroll  # scrolls/s
 
-FOCUS_EXIT_KEYS = 0.8          # keys/s (below ~9 WPM drops out)
-FOCUS_EXIT_BREAK_MOVE = 80.0   # px/s (deliberate pointer move breaks focus)
-FOCUS_EXIT_BREAK_SCROLL = 1.0  # scrolls/s (deliberate scroll breaks focus)
+FOCUS_EXIT_KEYS = _D.focus_exit_keys              # keys/s (below ~9 WPM drops out)
+FOCUS_EXIT_BREAK_MOVE = _D.focus_exit_break_move  # px/s (deliberate pointer move breaks focus)
+FOCUS_EXIT_BREAK_SCROLL = _D.focus_exit_break_scroll  # scrolls/s (deliberate scroll breaks focus)
 
 # ASSIST: Specific interaction anomaly
-ASSIST_ENTRY_CLICKS = 4.0      # clicks/s
-ASSIST_ENTRY_MAX_MOVE = 30.0   # px/s (in-place clicking on frozen target)
+ASSIST_ENTRY_CLICKS = _D.assist_entry_clicks      # clicks/s
+ASSIST_ENTRY_MAX_MOVE = _D.assist_entry_max_move  # px/s (in-place clicking on frozen target)
 
 # IDLE: Absence of interaction
 # 10.0s gives a real desktop user enough grace for reading, thinking, watching,
@@ -69,11 +77,34 @@ class StateEngine:
         "ANOMALY": "ASSIST",
     }
 
-    def __init__(self, window_duration=1.0):
+    def __init__(self, window_duration=1.0, profile=None):
+        """
+        Args:
+            window_duration: sliding smoothing window, seconds.
+            profile: optional adaptive_profile.UserProfile. When given, every
+                non-idle cycle's smoothed rates are fed to it and its
+                personalised thresholds are used. None → fixed defaults.
+        """
         self.window_duration = window_duration
+        self.profile = profile
         self.current_state = "IDLE"
         self.state_start_time = time.perf_counter()
+        # Re-anchored to the first `now` passed to determine_state(), so callers
+        # supplying their own clock (tests, replays) don't get a duration
+        # measured against a different clock for the first transition.
+        self._clock_anchored = False
         self.log = []  # List of (timestamp_str, old_state, new_state, duration)
+        self.transition_count = 0  # Total transitions ever (log itself is capped)
+
+        # Explainability: why the last decision was made, and the smoothed
+        # rates it was made on (what the dashboard should display).
+        self.last_reason = "starting up"
+        self.last_rates = {
+            "clicks_per_sec": 0.0,
+            "keys_per_sec": 0.0,
+            "movement_per_sec": 0.0,
+            "scrolls_per_sec": 0.0,
+        }
 
         # Sliding window history: stores (timestamp, clicks, keys, move_dist, scrolls, dt)
         self._history = deque()
@@ -82,6 +113,11 @@ class StateEngine:
         self.active_hold_until = 0.0
         self.focus_hold_until = 0.0
         self.assist_hold_until = 0.0
+
+    @property
+    def thresholds(self):
+        """Thresholds in effect right now (personalised if a profile is attached)."""
+        return self.profile.thresholds if self.profile is not None else DEFAULT_THRESHOLDS
 
     @classmethod
     def normalize_state(cls, state):
@@ -153,6 +189,7 @@ class StateEngine:
             ))
             self.current_state = target_state
             self.state_start_time = now
+            self.transition_count += 1
 
             if len(self.log) > 100:
                 self.log = self.log[-100:]
@@ -174,90 +211,138 @@ class StateEngine:
         """
         if now is None:
             now = time.perf_counter()
+        if not self._clock_anchored:
+            self.state_start_time = now
+            self._clock_anchored = True
 
         # ─── 1. Update rolling history first on every path ──────────────────
         self._update_window_history(metrics, now)
         smoothed = self._compute_window_rates()
+        self.last_rates = smoothed
+        r = smoothed  # short alias for reason strings
 
         idle_time = metrics.get("idle_time", 0.0)
 
-        # ─── 2. IDLE Check (Strict boundary: >= 5.0 seconds) ────────────────
+        # ─── 2. IDLE Check (boundary: >= IDLE_THRESHOLD seconds) ────────────
         if idle_time >= IDLE_THRESHOLD:
             self._history.clear()
             self.active_hold_until = 0.0
             self.focus_hold_until = 0.0
             self.assist_hold_until = 0.0
+            self.last_reason = f"no input for {idle_time:.0f}s (IDLE after {IDLE_THRESHOLD:.0f}s)"
             return self._transition_to("IDLE", now)
+
+        # ─── 2b. Learn from this cycle, then read the thresholds in effect ──
+        # Only non-idle cycles are observed (idle says nothing about the user's
+        # typing/mouse/scroll speed). The profile itself ignores channels that
+        # aren't in use this cycle.
+        if self.profile is not None:
+            self.profile.observe(smoothed)
+        t = self.thresholds
 
         # ─── 3. ASSIST Anomaly Evaluation (Priority over ACTIVE bursts) ─────
         # Specific anomaly: rage clicking (rapid clicking in place with no typing)
         if (
-            smoothed["clicks_per_sec"] >= ASSIST_ENTRY_CLICKS
-            and smoothed["movement_per_sec"] < ASSIST_ENTRY_MAX_MOVE
+            smoothed["clicks_per_sec"] >= t.assist_entry_clicks
+            and smoothed["movement_per_sec"] < t.assist_entry_max_move
             and smoothed["keys_per_sec"] == 0.0
         ):
             self.assist_hold_until = now + 1.2
+            self.last_reason = (f"{r['clicks_per_sec']:.1f} clicks/s in place "
+                                f"(ASSIST at ≥ {t.assist_entry_clicks:g}, no typing)")
             return self._transition_to("ASSIST", now)
 
         # ─── 4. Hold-time guards ────────────────────────────────────────────
         if self.current_state == "ASSIST":
             if now < self.assist_hold_until:
+                self.last_reason = "holding ASSIST briefly after click burst"
                 return "ASSIST"
             # Once assist_hold_until expires, fall through to re-classify into ACTIVE, FOCUS, or BROWSING
 
         if self.current_state == "ACTIVE" and now < self.active_hold_until:
+            self.last_reason = "holding ACTIVE (minimum dwell time)"
             return "ACTIVE"
 
         if self.current_state == "FOCUS" and now < self.focus_hold_until:
+            self.last_reason = "holding FOCUS (minimum dwell time)"
             return "FOCUS"
 
         # ─── 5. High-Intensity ACTIVE Evaluation (with Hysteresis) ──────────
         if self.current_state == "ACTIVE":
             # Exit condition: interaction settles below exit thresholds
             if (
-                smoothed["movement_per_sec"] < ACTIVE_EXIT_MOVE
-                and smoothed["clicks_per_sec"] < ACTIVE_EXIT_CLICKS
-                and smoothed["scrolls_per_sec"] < ACTIVE_EXIT_SCROLLS
+                smoothed["movement_per_sec"] < t.active_exit_move
+                and smoothed["clicks_per_sec"] < t.active_exit_clicks
+                and smoothed["scrolls_per_sec"] < t.active_exit_scrolls
             ):
                 # Dropped out of ACTIVE; continue evaluating FOCUS / BROWSING
                 pass
             else:
+                self.last_reason = "staying ACTIVE: " + self._first_reason([
+                    (r["movement_per_sec"] >= t.active_exit_move,
+                     f"mouse {r['movement_per_sec']:.0f} px/s ≥ exit {t.active_exit_move:.0f}"),
+                    (r["clicks_per_sec"] >= t.active_exit_clicks,
+                     f"clicks {r['clicks_per_sec']:.1f}/s ≥ exit {t.active_exit_clicks:g}"),
+                    (r["scrolls_per_sec"] >= t.active_exit_scrolls,
+                     f"scroll {r['scrolls_per_sec']:.1f}/s ≥ exit {t.active_exit_scrolls:.1f}"),
+                ])
                 return "ACTIVE"
         else:
             # Entry condition: high-intensity burst
             if (
-                smoothed["movement_per_sec"] >= ACTIVE_ENTRY_MOVE
-                or smoothed["clicks_per_sec"] >= ACTIVE_ENTRY_CLICKS
-                or smoothed["scrolls_per_sec"] >= ACTIVE_ENTRY_SCROLLS
+                smoothed["movement_per_sec"] >= t.active_entry_move
+                or smoothed["clicks_per_sec"] >= t.active_entry_clicks
+                or smoothed["scrolls_per_sec"] >= t.active_entry_scrolls
             ):
                 self.active_hold_until = now + 0.5
+                self.last_reason = self._first_reason([
+                    (r["movement_per_sec"] >= t.active_entry_move,
+                     f"mouse {r['movement_per_sec']:.0f} px/s ≥ {t.active_entry_move:.0f}"),
+                    (r["clicks_per_sec"] >= t.active_entry_clicks,
+                     f"clicks {r['clicks_per_sec']:.1f}/s ≥ {t.active_entry_clicks:g}"),
+                    (r["scrolls_per_sec"] >= t.active_entry_scrolls,
+                     f"scroll {r['scrolls_per_sec']:.1f}/s ≥ {t.active_entry_scrolls:.1f}"),
+                ])
                 return self._transition_to("ACTIVE", now)
 
         # ─── 6. Sustained FOCUS Evaluation (with Hysteresis) ────────────────
         if self.current_state == "FOCUS":
             # Exit condition: typing stops or deliberate pointer/scroll movement occurs
             if (
-                smoothed["keys_per_sec"] < FOCUS_EXIT_KEYS
-                or smoothed["movement_per_sec"] > FOCUS_EXIT_BREAK_MOVE
-                or smoothed["scrolls_per_sec"] >= FOCUS_EXIT_BREAK_SCROLL
+                smoothed["keys_per_sec"] < t.focus_exit_keys
+                or smoothed["movement_per_sec"] > t.focus_exit_break_move
+                or smoothed["scrolls_per_sec"] >= t.focus_exit_break_scroll
             ):
                 # Dropped out of FOCUS; continue evaluating BROWSING
                 pass
             else:
+                self.last_reason = (f"staying FOCUS: typing {r['keys_per_sec']:.1f} keys/s "
+                                    f"≥ exit {t.focus_exit_keys:.1f}")
                 return "FOCUS"
         else:
             # Entry condition: sustained typing with calm mouse/scroll
             if (
-                smoothed["keys_per_sec"] >= FOCUS_ENTRY_KEYS
-                and smoothed["movement_per_sec"] <= FOCUS_ENTRY_MAX_MOVE
-                and smoothed["scrolls_per_sec"] < FOCUS_ENTRY_MAX_SCROLL
+                smoothed["keys_per_sec"] >= t.focus_entry_keys
+                and smoothed["movement_per_sec"] <= t.focus_entry_max_move
+                and smoothed["scrolls_per_sec"] < t.focus_entry_max_scroll
             ):
                 self.focus_hold_until = now + 0.6
+                self.last_reason = (f"typing {r['keys_per_sec']:.1f} keys/s ≥ {t.focus_entry_keys:.1f}, "
+                                    f"mouse calm ({r['movement_per_sec']:.0f} ≤ {t.focus_entry_max_move:.0f} px/s)")
                 return self._transition_to("FOCUS", now)
 
         # ─── 7. Default State: BROWSING ─────────────────────────────────────
         # Ordinary computer use: reading, casual cursor movement, occasional clicks, normal scrolling
+        self.last_reason = "normal activity, below ACTIVE and FOCUS thresholds"
         return self._transition_to("BROWSING", now)
+
+    @staticmethod
+    def _first_reason(candidates):
+        """First description whose condition holds (the signal that decided it)."""
+        for condition, text in candidates:
+            if condition:
+                return text
+        return candidates[0][1]
 
     def get_state_duration(self, now=None):
         """How long the system has been in the current state in seconds."""
@@ -267,3 +352,7 @@ class StateEngine:
     def get_log(self, n=50):
         """Return last n transition entries."""
         return self.log[-n:]
+
+    def clear_log(self):
+        """Clear the visible transition log (transition_count keeps the total)."""
+        self.log.clear()
